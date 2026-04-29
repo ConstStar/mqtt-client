@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <assert.h>
 
 /* 平台兼容类型定义 */
 #ifdef _WIN32
@@ -152,21 +153,25 @@ EXT uint16_t mqtt_parse_pub_msg_ptr(const uint8_t* buf, const uint8_t** msg_ptr)
 
 /** 初始化 MQTT 连接句柄
  * @param broker 连接句柄指针
- * @param client_id 客户端标识符字符串
+ * @param client_id 客户端标识符
  * @param client_id_len 客户端标识符长度
  * @retval  1 成功
  * @retval -2 参数错误
  */
-EXT int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, const uint16_t client_id_len);
+EXT int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, uint16_t client_id_len);
 
 /** 设置认证信息（用户名和密码）
  * @param broker 连接句柄指针
- * @param username 用户名字符串
- * @param password 密码字符串
+ * @param username 用户名
+ * @param username_len 用户名长度
+ * @param password 密码
+ * @param password_len 密码长度
  * @retval  1 成功
  * @retval -2 参数错误
  */
-EXT int8_t mqtt_init_auth(mqtt_broker_handle_t* broker, const char* username, const char* password);
+EXT int8_t mqtt_init_auth(mqtt_broker_handle_t* broker,
+                          const char* username, uint16_t username_len,
+                          const char* password, uint16_t password_len);
 
 /** 设置保持连接时间
  * @param broker 连接句柄指针
@@ -208,10 +213,10 @@ EXT int8_t mqtt_pingresp(mqtt_broker_handle_t* broker);
 
 /** 发布消息（自动生成报文标识符）
  * @param broker 连接句柄指针
- * @param topic 主题字符串起始指针
- * @param topic_end 主题字符串结束指针（用于计算长度）
- * @param msg 消息内容起始指针
- * @param msg_end 消息内容结束指针（用于计算长度）
+ * @param topic 主题
+ * @param topic_len 主题长度
+ * @param msg 消息内容
+ * @param msg_len 消息长度
  * @param dup DUP 标志
  * @param retain RETAIN 标志
  * @param qos QoS 等级 (0/1/2)
@@ -221,17 +226,17 @@ EXT int8_t mqtt_pingresp(mqtt_broker_handle_t* broker);
  * @retval -2 参数错误
  */
 EXT int8_t mqtt_publish(mqtt_broker_handle_t* broker,
-                        const char* topic, const char* topic_end,
-                        const char* msg, const char* msg_end,
+                        const char* topic, uint16_t topic_len,
+                        const char* msg, uint16_t msg_len,
                         BOOL dup, BOOL retain, uint8_t qos,
                         uint16_t* msg_id_out);
 
 /** 发布消息（指定报文标识符，用于重发）
  * @param broker 连接句柄指针
- * @param topic 主题字符串起始指针
- * @param topic_end 主题字符串结束指针
- * @param msg 消息内容起始指针
- * @param msg_end 消息内容结束指针
+ * @param topic 主题
+ * @param topic_len 主题长度
+ * @param msg 消息内容
+ * @param msg_len 消息长度
  * @param dup DUP 标志
  * @param retain RETAIN 标志
  * @param qos QoS 等级 (0/1/2)
@@ -241,8 +246,8 @@ EXT int8_t mqtt_publish(mqtt_broker_handle_t* broker,
  * @retval -2 参数错误
  */
 EXT int8_t mqtt_publish_with_messageid(mqtt_broker_handle_t* broker,
-                                       const char* topic, const char* topic_end,
-                                       const char* msg, const char* msg_end,
+                                       const char* topic, uint16_t topic_len,
+                                       const char* msg, uint16_t msg_len,
                                        BOOL dup, BOOL retain, uint8_t qos,
                                        uint16_t msg_id);
 
@@ -258,24 +263,30 @@ EXT int8_t mqtt_pub_ack(mqtt_broker_handle_t* broker, uint16_t msg_id, MQTT_ACK_
 
 /** 订阅主题
  * @param broker 连接句柄指针
- * @param topic 主题字符串
+ * @param topic 主题
+ * @param topic_len 主题长度
  * @param qos_max 支持的最大 QoS 等级
  * @param msg_id_out 输出报文标识符（可为 NULL）
  * @retval  1 成功
  * @retval -1 发送失败
  * @retval -2 参数错误
  */
-EXT int8_t mqtt_subscribe(mqtt_broker_handle_t* broker, const char* topic, uint8_t qos_max, uint16_t* msg_id_out);
+EXT int8_t mqtt_subscribe(mqtt_broker_handle_t* broker,
+                          const char* topic, uint16_t topic_len,
+                          uint8_t qos_max, uint16_t* msg_id_out);
 
 /** 取消订阅主题
  * @param broker 连接句柄指针
- * @param topic 主题字符串
+ * @param topic 主题
+ * @param topic_len 主题长度
  * @param msg_id_out 输出报文标识符（可为 NULL）
  * @retval  1 成功
  * @retval -1 发送失败
  * @retval -2 参数错误
  */
-EXT int8_t mqtt_unsubscribe(mqtt_broker_handle_t* broker, const char* topic, uint16_t* msg_id_out);
+EXT int8_t mqtt_unsubscribe(mqtt_broker_handle_t* broker,
+                            const char* topic, uint16_t topic_len,
+                            uint16_t* msg_id_out);
 
 #ifdef __cplusplus
 }

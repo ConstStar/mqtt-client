@@ -3,6 +3,18 @@
 #include <string.h>
 #include "mqtt.h"
 
+/* 辅助：编码 MQTT 剩余长度，返回所占字节数（1~4） */
+static uint8_t encode_remain_len(uint32_t length, uint8_t* out_buf) {
+    uint8_t bytes = 0;
+    do {
+        uint8_t digit = length % 128;
+        length /= 128;
+        if (length > 0) digit |= 0x80;
+        out_buf[bytes++] = digit;
+    } while (length > 0);
+    return bytes;
+}
+
 /* 计算剩余长度字段的字节数 */
 uint8_t mqtt_num_rem_len_bytes(const uint8_t* buf) {
     uint8_t num_bytes = 1;
@@ -127,7 +139,10 @@ uint16_t mqtt_parse_pub_msg_ptr(const uint8_t* buf, const uint8_t** msg_ptr) {
 }
 
 /* 初始化连接句柄 */
-int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, const uint16_t client_id_len) {
+int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, uint16_t client_id_len) {
+    assert(broker != NULL);
+    assert(client_id != NULL || client_id_len == 0);
+
     if (broker == NULL) {
         return -2;
     }
@@ -138,7 +153,7 @@ int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, const uint
     memset(broker->username, 0, sizeof(broker->username));
     memset(broker->password, 0, sizeof(broker->password));
 
-    if (client_id) {
+    if (client_id && client_id_len > 0) {
         if ((client_id_len + 1) > sizeof(broker->client_id)) {
             return -2;
         }
@@ -149,7 +164,7 @@ int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, const uint
     }
 
     broker->send_callback = NULL;
-    broker->mqtt_comm = (SOCKET)NULL;
+    broker->mqtt_comm = INVALID_SOCKET;
     broker->clean_session = TRUE;
     broker->will_flag = FALSE;
     broker->will_qos = 0;
@@ -159,33 +174,46 @@ int8_t mqtt_init(mqtt_broker_handle_t* broker, const char* client_id, const uint
 }
 
 /* 设置认证信息 */
-int8_t mqtt_init_auth(mqtt_broker_handle_t* broker, const char* username, const char* password) {
+int8_t mqtt_init_auth(mqtt_broker_handle_t* broker,
+                      const char* username, uint16_t username_len,
+                      const char* password, uint16_t password_len) {
+    assert(broker != NULL);
+    assert(username != NULL && username_len > 0 && username_len < MQTT_CONF_USERNAME_LENGTH);
+    assert(password != NULL && password_len > 0 && password_len < MQTT_CONF_PASSWORD_LENGTH);
+
     if ((broker == NULL) || (username == NULL) || (password == NULL)) {
         return -2;
     }
-
-    const uint32_t username_len = strlen(username);
-    const uint32_t password_len = strlen(password);
-
-    if (((username_len + 1) > sizeof(broker->username)) ||
-        ((password_len + 1) > sizeof(broker->password))) {
+    if (username_len == 0 || password_len == 0) {
         return -2;
     }
 
-    memcpy(broker->username, username, username_len + 1);
-    memcpy(broker->password, password, password_len + 1);
+    if ((username_len + 1) > sizeof(broker->username) ||
+        (password_len + 1) > sizeof(broker->password)) {
+        return -2;
+    }
+
+    memcpy(broker->username, username, username_len);
+    broker->username[username_len] = '\0';
+    memcpy(broker->password, password, password_len);
+    broker->password[password_len] = '\0';
 
     return 1;
 }
 
 /* 设置保持连接时间 */
 void mqtt_set_alive(mqtt_broker_handle_t* broker, uint16_t alive) {
+    assert(broker != NULL);
     broker->keep_alive = alive;
 }
 
-/* 连接至 Broker */
+/* CONNECT报文 固定报头（剩余长度小于128） */
 int8_t mqtt_connect(mqtt_broker_handle_t* broker) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
 
@@ -193,18 +221,21 @@ int8_t mqtt_connect(mqtt_broker_handle_t* broker) {
     const uint32_t username_len = strlen(broker->username);
     const uint32_t password_len = strlen(broker->password);
 
+    /* 客户端标识符、用户名、密码长度不能超过65535 */
     if (client_id_len > 65535 || username_len > 65535 || password_len > 65535) {
         return -2;
     }
+    /* 如果客户端提供了一个零字节的客户端标识符，它必须同时将清理会话标志设置为 1 [MQTT-3.1.3-7] */
     if ((client_id_len == 0) && (broker->clean_session != TRUE)) {
         return -2;
     }
+    /* Qos范围只能是0~2 */
     if (broker->will_qos > 3) {
         return -2;
     }
 
     /* 计算有效载荷长度 */
-    uint16_t payload_len = client_id_len + 2; /* 2 字节长度字段 */
+    uint16_t payload_len = client_id_len + 2;   /* 客户端ID长度+内容 */
     if (username_len) {
         payload_len += username_len + 2;
     }
@@ -212,52 +243,44 @@ int8_t mqtt_connect(mqtt_broker_handle_t* broker) {
         payload_len += password_len + 2;
     }
 
-    const uint32_t remain_length = 10 + payload_len; /* 可变报头 10 字节 + 有效载荷 */
+    const uint32_t remain_length = 10 + payload_len; /* 可变报头固定10字节 + 有效载荷 */
 
     /* ---------- 1. 固定报头 ---------- */
+    uint8_t fixed_header_buf[4];
+    uint8_t* ptr = fixed_header_buf;
+
     /* 第1字节：高4位报文类型（CONNECT=1），低4位保留为0 */
-    /* 第2字节起：剩余长度（变长编码），这里只处理剩余长度<128和<16383的情况 */
-    if (remain_length <= 127) {
-        uint8_t fixed_header[2] = {
-            (1 << 4),                           /* 第1字节：类型1，保留位0 */
-            (uint8_t)(remain_length & 0x7F)     /* 第2字节：剩余长度<128，最高位为0 */
-        };
-        if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
-            return -1;
-        }
-    } else if (remain_length <= 16383) {
-        uint8_t fixed_header[3] = {
-            (1 << 4),                                   /* 第1字节：类型1，保留位0 */
-            (uint8_t)((remain_length % 128) | 0x80),    /* 第2字节：剩余长度低7位，最高位为1表示后面还有 */
-            (uint8_t)(remain_length / 128)              /* 第3字节：剩余长度高7位 */
-        };
-        if (broker->send_callback(broker->mqtt_comm, fixed_header, 3) != 3) {
-            return -1;
-        }
-    } else {
+    *ptr++ = 0x10;
+    uint8_t rl_bytes = encode_remain_len(remain_length, ptr);
+    ptr += rl_bytes;
+
+    if (broker->send_callback(broker->mqtt_comm, fixed_header_buf, 1 + rl_bytes) != (1 + rl_bytes)) {
         return -1;
     }
 
     /* ---------- 2. 可变报头 ---------- */
-    /* 可变报头一共10个字节 */
-    /* 第1-2字节：协议名称长度，固定为0x00 0x04（高字节在前） */
-    /* 第3-6字节：协议名称，固定为"MQTT"四个字母 */
-    /* 第7字节：协议级别，MQTT3.1.1固定为4 */
-    /* 第8字节：连接标志，每个位含义见下面 */
-    /* 第9-10字节：保活时间，单位秒，高字节在前 */
+    /* 可变报头一共10个字节：
+     * 第1-2字节：协议名称长度，固定为0x00 0x04
+     * 第3-6字节：协议名称，固定为"MQTT"
+     * 第7字节：协议级别，MQTT3.1.1固定为4
+     * 第8字节：连接标志
+     * 第9-10字节：保活时间
+     */
     uint8_t var_header[10] = {
-        0x00, 0x04,                     /* 协议名长度 */
-        'M', 'Q', 'T', 'T',             /* 协议名 "MQTT" */
-        0x04                            /* 协议级别 */
+        0x00, 0x04,            /* 协议名长度 */
+        'M', 'Q', 'T', 'T',    /* 协议名 */
+        0x04,                  /* 协议级别 */
+        0x00,                  /* 连接标志占位 */
+        0x00, 0x00             /* 保活时间占位 */
     };
 
-    /* 连接标志字节（第8字节）：
-     * bit7: 用户名标志，1表示有效载荷包含用户名
-     * bit6: 密码标志，1表示有效载荷包含密码
-     * bit5: 遗嘱保留，1表示遗嘱消息为保留消息
-     * bit4-3: 遗嘱QoS，取值0/1/2
-     * bit2: 遗嘱标志，1表示有遗嘱消息
-     * bit1: 清理会话，1表示清理会话
+    /* 连接标志位：
+     * bit7: 用户名标志
+     * bit6: 密码标志
+     * bit5: 遗嘱保留
+     * bit4-3: 遗嘱QoS
+     * bit2: 遗嘱标志
+     * bit1: 清理会话
      * bit0: 保留位，必须为0
      */
     uint8_t flags = 0;
@@ -277,187 +300,151 @@ int8_t mqtt_connect(mqtt_broker_handle_t* broker) {
     }
 
     /* ---------- 3. 有效载荷 ---------- */
-    /* 有效载荷按顺序依次为：客户端ID、遗嘱主题（略）、遗嘱消息（略）、用户名、密码 */
-    /* 每个字符串都是2字节长度+内容的形式，长度字段高字节在前 */
+    /* 发送客户端标识符长度 + 标识符内容 */
+    uint8_t len_buf[2];
+    len_buf[0] = (client_id_len >> 8) & 0xFF;
+    len_buf[1] = client_id_len & 0xFF;
+    if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) return -1;
+    if (broker->send_callback(broker->mqtt_comm, broker->client_id, client_id_len) != client_id_len) return -1;
 
-    /* 客户端标识符 */
-    uint8_t len_buf[2] = {
-        (client_id_len >> 8) & 0xFF,   /* 长度高字节 */
-        client_id_len & 0xFF           /* 长度低字节 */
-    };
-    if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) {
-        return -1;
-    }
-    if (broker->send_callback(broker->mqtt_comm, broker->client_id, client_id_len) != client_id_len) {
-        return -1;
-    }
-
-    /* 用户名 */
+    /* 用户名（如果有） */
     if (username_len) {
         len_buf[0] = (username_len >> 8) & 0xFF;
         len_buf[1] = username_len & 0xFF;
-        if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) {
-            return -1;
-        }
-        if (broker->send_callback(broker->mqtt_comm, broker->username, username_len) != username_len) {
-            return -1;
-        }
+        if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) return -1;
+        if (broker->send_callback(broker->mqtt_comm, broker->username, username_len) != username_len) return -1;
     }
 
-    /* 密码 */
+    /* 密码（如果有） */
     if (password_len) {
         len_buf[0] = (password_len >> 8) & 0xFF;
         len_buf[1] = password_len & 0xFF;
-        if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) {
-            return -1;
-        }
-        if (broker->send_callback(broker->mqtt_comm, broker->password, password_len) != password_len) {
-            return -1;
-        }
+        if (broker->send_callback(broker->mqtt_comm, len_buf, 2) != 2) return -1;
+        if (broker->send_callback(broker->mqtt_comm, broker->password, password_len) != password_len) return -1;
     }
 
     return 1;
 }
 
-/* 断开连接 */
+/* DISCONNECT报文 固定报头 */
 int8_t mqtt_disconnect(mqtt_broker_handle_t* broker) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
 
-    /* DISCONNECT报文固定报头只有2字节 */
-    /* 第1字节：高4位类型（14），低4位保留为0 */
-    /* 第2字节：剩余长度，固定为0 */
-    uint8_t fixed_header[2] = {
-        (14 << 4),  /* 类型14，保留位0 */
-        0x00        /* 剩余长度0 */
-    };
-
-    if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
+    /* 第1字节：高4位类型（14），低4位保留为0；第2字节：剩余长度0 */
+    uint8_t packet[2] = { (14 << 4), 0x00 };
+    if (broker->send_callback(broker->mqtt_comm, packet, 2) != 2) {
         return -1;
     }
-
     return 1;
 }
 
-/* 发送 PINGREQ */
+/* PINGREQ报文 固定报头 */
 int8_t mqtt_pingreq(mqtt_broker_handle_t* broker) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
 
-    /* PINGREQ报文固定报头只有2字节 */
-    /* 第1字节：高4位类型（12），低4位保留为0 */
-    /* 第2字节：剩余长度，固定为0 */
-    uint8_t fixed_header[2] = {
-        (12 << 4),  /* 类型12，保留位0 */
-        0x00
-    };
-
-    if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
+    uint8_t packet[2] = { (12 << 4), 0x00 };
+    if (broker->send_callback(broker->mqtt_comm, packet, 2) != 2) {
         return -1;
     }
-
     return 1;
 }
 
-/* 发送 PINGRESP */
+/* PINGRESP报文 固定报头 */
 int8_t mqtt_pingresp(mqtt_broker_handle_t* broker) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
 
-    /* PINGRESP报文固定报头只有2字节 */
-    /* 第1字节：高4位类型（13），低4位保留为0 */
-    /* 第2字节：剩余长度，固定为0 */
-    uint8_t fixed_header[2] = {
-        (13 << 4),  /* 类型13，保留位0 */
-        0x00
-    };
-
-    if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
+    uint8_t packet[2] = { (13 << 4), 0x00 };
+    if (broker->send_callback(broker->mqtt_comm, packet, 2) != 2) {
         return -1;
     }
-
     return 1;
 }
 
-/* 发布消息（自动生成报文标识符） */
+/* PUBLISH报文（自动生成报文标识符） */
 int8_t mqtt_publish(mqtt_broker_handle_t* broker,
-                    const char* topic, const char* topic_end,
-                    const char* msg, const char* msg_end,
+                    const char* topic, uint16_t topic_len,
+                    const char* msg, uint16_t msg_len,
                     BOOL dup, BOOL retain, uint8_t qos,
                     uint16_t* msg_id_out) {
     if (msg_id_out) {
         *msg_id_out = broker->seq;
     }
-    return mqtt_publish_with_messageid(broker, topic, topic_end, msg, msg_end,
+    return mqtt_publish_with_messageid(broker, topic, topic_len, msg, msg_len,
                                        dup, retain, qos, broker->seq++);
 }
 
-/* 发布消息（指定报文标识符） */
+/* PUBLISH报文（指定报文标识符） */
 int8_t mqtt_publish_with_messageid(mqtt_broker_handle_t* broker,
-                                   const char* topic, const char* topic_end,
-                                   const char* msg, const char* msg_end,
+                                   const char* topic, uint16_t topic_len,
+                                   const char* msg, uint16_t msg_len,
                                    BOOL dup, BOOL retain, uint8_t qos,
                                    uint16_t msg_id) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+    assert(topic != NULL);
+    assert(msg != NULL);
+    assert(topic_len > 0 && topic_len <= 65535);
+    assert(msg_len <= 65535);
+    assert(qos <= 3);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
-    if ((topic == NULL) || (msg == NULL)) {
+    if (topic == NULL || msg == NULL) {
         return -2;
     }
-
-    const uint32_t topic_len = topic_end - topic;
-    const uint32_t msg_len = msg_end - msg;
-
-    if ((topic_len > 65535) || (msg_len > 65535)) {
+    if (topic_len == 0 || topic_len > 65535) {
         return -2;
     }
     if (qos > 3) {
         return -2;
     }
 
-    uint32_t remain_length = 2 + topic_len + msg_len; /* 主题长度字段2字节 + 主题 + 消息内容 */
+    uint32_t remain_length = 2 + topic_len + msg_len;    /* 主题长度字段2字节 + 主题 + 消息内容 */
     if (qos > 0) {
-        remain_length += 2; /* QoS1/2时还需要2字节的报文标识符 */
+        remain_length += 2;  /* 报文标识符 */
     }
 
     /* ---------- 1. 固定报头 ---------- */
-    /* 第1字节：高4位报文类型（PUBLISH=3），低4位分别是：
-     * bit3: DUP重发标志
-     * bit2-1: QoS等级
-     * bit0: RETAIN保留标志
-     */
-    uint8_t byte1 = (3 << 4);           /* 类型3 */
-    if (retain) byte1 |= 0x01;          /* RETAIN */
-    if (qos & 1) byte1 |= 0x02;         /* QoS bit0 */
-    if (qos & 2) byte1 |= 0x04;         /* QoS bit1 */
-    if (dup)    byte1 |= 0x08;          /* DUP */
+    uint8_t fixed_header_buf[4];
+    uint8_t* ptr = fixed_header_buf;
 
-    if (remain_length <= 127) {
-        uint8_t fixed_header[2] = {
-            byte1,
-            (uint8_t)(remain_length & 0x7F)   /* 第2字节：剩余长度，最高位为0 */
-        };
-        if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
-            return -1;
-        }
-    } else if (remain_length <= 16383) {
-        uint8_t fixed_header[3] = {
-            byte1,
-            (uint8_t)((remain_length % 128) | 0x80),   /* 第2字节：低7位，最高位为1 */
-            (uint8_t)(remain_length / 128)             /* 第3字节：高7位 */
-        };
-        if (broker->send_callback(broker->mqtt_comm, fixed_header, 3) != 3) {
-            return -1;
-        }
-    } else {
-        return -2;
+    /* 第1字节：高4位报文类型（PUBLISH=3），低4位分别是：bit3 DUP, bit2-1 QoS, bit0 RETAIN */
+    uint8_t byte1 = (3 << 4);
+    if (retain) byte1 |= 0x01;
+    if (qos & 1) byte1 |= 0x02;
+    if (qos & 2) byte1 |= 0x04;
+    if (dup)    byte1 |= 0x08;
+    *ptr++ = byte1;
+
+    uint8_t rl_bytes = encode_remain_len(remain_length, ptr);
+    ptr += rl_bytes;
+
+    if (broker->send_callback(broker->mqtt_comm, fixed_header_buf, 1 + rl_bytes) != (1 + rl_bytes)) {
+        return -1;
     }
 
     /* ---------- 2. 可变报头 ---------- */
-    /* 先发主题长度（2字节，高字节在前），再发主题名（UTF-8字符串） */
+    /* 主题长度 + 主题名 */
     uint8_t topic_len_buf[2] = {
         (topic_len >> 8) & 0xFF,
         topic_len & 0xFF
@@ -469,7 +456,7 @@ int8_t mqtt_publish_with_messageid(mqtt_broker_handle_t* broker,
         return -1;
     }
 
-    /* 如果QoS>0，还要发送2字节的报文标识符（高字节在前） */
+    /* 报文标识符（QoS > 0 时） */
     if (qos > 0) {
         uint8_t msg_id_buf[2] = {
             (msg_id >> 8) & 0xFF,
@@ -490,25 +477,29 @@ int8_t mqtt_publish_with_messageid(mqtt_broker_handle_t* broker,
     return 1;
 }
 
-/* 发送 PUBACK / PUBREC / PUBREL / PUBCOMP */
+/* 发送 PUBACK、PUBREL、PUBREC、PUBCOMP 通用报文 */
 int8_t mqtt_pub_ack(mqtt_broker_handle_t* broker, uint16_t msg_id, MQTT_ACK_TYPE type) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+    assert(type == MQTT_ACK_TYPE_PUBACK || type == MQTT_ACK_TYPE_PUBREC ||
+           type == MQTT_ACK_TYPE_PUBREL || type == MQTT_ACK_TYPE_PUBCOMP);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
 
-    /* 固定报头2字节 */
-    /* 第1字节：高4位报文类型（由参数type决定），低4位固定为0x02（bit1必须为1，其余保留为0） */
-    /* 第2字节：剩余长度，固定为2（因为可变报头只有2字节的报文标识符） */
+    /* 固定报头2字节：第1字节类型+低4位固定0x02，第2字节剩余长度2 */
     uint8_t fixed_header[2] = {
-        (uint8_t)((type << 4) | 0x02),  /* 类型 + 固定低4位 */
-        0x02                            /* 剩余长度 = 2 */
+        (uint8_t)((type << 4) | 0x02),
+        0x02
     };
-
+    
     if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
         return -1;
     }
 
-    /* 可变报头只有2字节的报文标识符（高字节在前） */
+    /* 可变报头：2字节报文标识符 */
     uint8_t var_header[2] = {
         (msg_id >> 8) & 0xFF,
         msg_id & 0xFF
@@ -521,37 +512,40 @@ int8_t mqtt_pub_ack(mqtt_broker_handle_t* broker, uint16_t msg_id, MQTT_ACK_TYPE
     return 1;
 }
 
-/* 订阅主题 */
-int8_t mqtt_subscribe(mqtt_broker_handle_t* broker, const char* topic, uint8_t qos_max, uint16_t* msg_id_out) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+/* SUBSCRIBE报文 */
+int8_t mqtt_subscribe(mqtt_broker_handle_t* broker,
+                      const char* topic, uint16_t topic_len,
+                      uint8_t qos_max, uint16_t* msg_id_out) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+    assert(topic != NULL);
+    assert(topic_len > 0 && topic_len <= 65535);
+    assert(qos_max <= 2);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
-    if (topic == NULL) {
+    if (topic == NULL || topic_len == 0 || topic_len > 65535) {
         return -2;
     }
 
-    const uint32_t topic_len = strlen(topic);
-    if (topic_len > 65535) {
-        return -2;
-    }
-
-    const uint32_t remain_length = 2 + 2 + topic_len + 1; /* 报文标识符(2) + 主题长度(2) + 主题 + QoS(1) */
+    /* 剩余长度 = 报文标识符(2) + 主题长度(2) + 主题 + QoS(1) */
+    const uint32_t remain_length = 2 + 2 + topic_len + 1;
     if (remain_length > 127) {
-        return -2; /* 本实现仅支持剩余长度<128的订阅报文，保证固定报头只占2字节 */
+        return -2;   /* 本实现仅支持剩余长度<128的订阅报文 */
     }
 
-    /* 固定报头 */
-    /* 第1字节：高4位类型（8），低4位固定为0x02（bit1必须为1，其余保留为0） */
-    /* 第2字节：剩余长度 */
+    /* 固定报头：第1字节类型(8)+低4位0x02，第2字节剩余长度 */
     uint8_t fixed_header[2] = {
-        (8 << 4) | 0x02,                /* 类型8，低4位固定0x02 */
+        (8 << 4) | 0x02,
         (uint8_t)(remain_length & 0x7F)
     };
     if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
         return -1;
     }
 
-    /* 可变报头：2字节报文标识符（高字节在前） */
+    /* 可变报头：2字节报文标识符 */
     uint16_t msg_id = broker->seq++;
     if (msg_id_out) {
         *msg_id_out = msg_id;
@@ -560,11 +554,11 @@ int8_t mqtt_subscribe(mqtt_broker_handle_t* broker, const char* topic, uint8_t q
         (msg_id >> 8) & 0xFF,
         msg_id & 0xFF
     };
+
     if (broker->send_callback(broker->mqtt_comm, var_header, 2) != 2) {
         return -1;
     }
-
-    /* 有效载荷：主题长度(2字节) + 主题名 + 期望的QoS(1字节) */
+    /* 有效载荷：主题长度 + 主题 + QoS */
     uint8_t topic_len_buf[2] = {
         (topic_len >> 8) & 0xFF,
         topic_len & 0xFF
@@ -575,46 +569,47 @@ int8_t mqtt_subscribe(mqtt_broker_handle_t* broker, const char* topic, uint8_t q
     if (broker->send_callback(broker->mqtt_comm, topic, topic_len) != topic_len) {
         return -1;
     }
-
-    uint8_t qos_byte = qos_max & 0x03;   /* 只取低2位有效 */
+    
+    uint8_t qos_byte = qos_max & 0x03;
     if (broker->send_callback(broker->mqtt_comm, &qos_byte, 1) != 1) {
         return -1;
     }
-
     return 1;
 }
 
-/* 取消订阅主题 */
-int8_t mqtt_unsubscribe(mqtt_broker_handle_t* broker, const char* topic, uint16_t* msg_id_out) {
-    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == (SOCKET)NULL)) {
+/* UNSUBSCRIBE报文 */
+int8_t mqtt_unsubscribe(mqtt_broker_handle_t* broker,
+                        const char* topic, uint16_t topic_len,
+                        uint16_t* msg_id_out) {
+    assert(broker != NULL);
+    assert(broker->send_callback != NULL);
+    assert(broker->mqtt_comm != INVALID_SOCKET);
+    assert(topic != NULL);
+    assert(topic_len > 0 && topic_len <= 65535);
+
+    if ((broker == NULL) || (broker->send_callback == NULL) || (broker->mqtt_comm == INVALID_SOCKET)) {
         return -2;
     }
-    if (topic == NULL) {
+    if (topic == NULL || topic_len == 0 || topic_len > 65535) {
         return -2;
     }
 
-    const uint16_t topic_len = strlen(topic);
-    if (topic_len > 65535) {
-        return -2;
-    }
-
-    const uint32_t remain_length = 2 + 2 + topic_len; /* 报文标识符(2) + 主题长度(2) + 主题 */
+    /* 剩余长度 = 报文标识符(2) + 主题长度(2) + 主题 */
+    const uint32_t remain_length = 2 + 2 + topic_len;
     if (remain_length > 127) {
         return -2;
     }
 
-    /* 固定报头 */
-    /* 第1字节：高4位类型（10），低4位固定为0x02（bit1必须为1，其余保留为0） */
-    /* 第2字节：剩余长度 */
+    /* 固定报头：第1字节类型(10)+低4位0x02，第2字节剩余长度 */
     uint8_t fixed_header[2] = {
-        (10 << 4) | 0x02,               /* 类型10，低4位固定0x02 */
+        (10 << 4) | 0x02,
         (uint8_t)(remain_length & 0x7F)
     };
     if (broker->send_callback(broker->mqtt_comm, fixed_header, 2) != 2) {
         return -1;
     }
 
-    /* 可变报头：2字节报文标识符（高字节在前） */
+    /* 可变报头：2字节报文标识符 */
     uint16_t msg_id = broker->seq++;
     if (msg_id_out) {
         *msg_id_out = msg_id;
@@ -626,8 +621,8 @@ int8_t mqtt_unsubscribe(mqtt_broker_handle_t* broker, const char* topic, uint16_
     if (broker->send_callback(broker->mqtt_comm, var_header, 2) != 2) {
         return -1;
     }
-
-    /* 有效载荷：主题长度(2字节) + 主题名 */
+    
+    /* 有效载荷：主题长度 + 主题 */
     uint8_t topic_len_buf[2] = {
         (topic_len >> 8) & 0xFF,
         topic_len & 0xFF

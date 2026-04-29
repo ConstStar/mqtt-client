@@ -38,6 +38,42 @@ static int socket_send(int sock, const void* buf, unsigned int count) {
     return send(sock, buf, count, MSG_NOSIGNAL);
 }
 
+/* ---------- 从 socket 读取一个完整的 MQTT 报文 ---------- */
+static int recv_mqtt_packet(uint8_t* buf, int buf_size) {
+    int total = 0;
+    int ret;
+
+    /* 至少读取 2 字节 (固定报头) */
+    ret = recv(g_sock, buf, 2, 0);
+    if (ret <= 0) return ret;
+    total += ret;
+
+    /* 继续读取剩余长度字段 (直到最高位为0) */
+    while ((buf[total-1] & 0x80) && total < 5) {
+        ret = recv(g_sock, buf + total, 1, 0);
+        if (ret <= 0) return ret;
+        total += ret;
+    }
+
+    /* 计算剩余长度并读取剩余数据 */
+    uint16_t rem_len = mqtt_parse_rem_len(buf);
+    int header_len = 1 + mqtt_num_rem_len_bytes(buf);
+    int packet_len = header_len + rem_len;
+
+    if (packet_len > buf_size) {
+        fprintf(stderr, "Packet too large: %d > %d\n", packet_len, buf_size);
+        return -1;
+    }
+
+    while (total < packet_len) {
+        ret = recv(g_sock, buf + total, packet_len - total, 0);
+        if (ret <= 0) return ret;
+        total += ret;
+    }
+
+    return total;
+}
+
 /* ---------- 连接到 Broker ---------- */
 static int connect_broker(const char* host, uint16_t port) {
     struct sockaddr_in addr;
@@ -87,13 +123,38 @@ static int mqtt_handshake(void) {
     }
 
     printf("CONNECT sent, waiting for CONNACK...\n");
+
+    // 等待 CONNACK 报文（超时 5 秒）
+    uint8_t buf[256];
+    fd_set readfds;
+    struct timeval tv;
+    FD_ZERO(&readfds);
+    FD_SET(g_sock, &readfds);
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    int ret = select(g_sock + 1, &readfds, NULL, NULL, &tv);
+    if (ret <= 0) {
+        fprintf(stderr, "Timeout or error waiting for CONNACK\n");
+        return -1;
+    }
+    int len = recv_mqtt_packet(buf, sizeof(buf));
+    if (len <= 0) {
+        fprintf(stderr, "Failed to receive CONNACK\n");
+        return -1;
+    }
+    uint8_t type = MQTTParseMessageType(buf);
+    if (type != MQTT_MSG_CONNACK) {
+        fprintf(stderr, "Expected CONNACK, got %02X\n", type);
+        return -1;
+    }
+    printf("CONNACK received\n");
     return 0;
 }
 
 /* ---------- 订阅主题 ---------- */
 static int subscribe_topic(const char* topic) {
     uint16_t msg_id;
-    if (mqtt_subscribe(&g_broker, topic, 1, &msg_id) != 1) {
+    if (mqtt_subscribe(&g_broker, topic, strlen(topic), 1, &msg_id) != 1) {
         fprintf(stderr, "Subscribe to '%s' failed\n", topic);
         return -1;
     }
@@ -152,42 +213,6 @@ static void handle_mqtt_packet(const uint8_t* buf, int len) {
     }
 }
 
-/* ---------- 从 socket 读取一个完整的 MQTT 报文 ---------- */
-static int recv_mqtt_packet(uint8_t* buf, int buf_size) {
-    int total = 0;
-    int ret;
-
-    /* 至少读取 2 字节 (固定报头) */
-    ret = recv(g_sock, buf, 2, 0);
-    if (ret <= 0) return ret;
-    total += ret;
-
-    /* 继续读取剩余长度字段 (直到最高位为0) */
-    while ((buf[total-1] & 0x80) && total < 5) {
-        ret = recv(g_sock, buf + total, 1, 0);
-        if (ret <= 0) return ret;
-        total += ret;
-    }
-
-    /* 计算剩余长度并读取剩余数据 */
-    uint16_t rem_len = mqtt_parse_rem_len(buf);
-    int header_len = 1 + mqtt_num_rem_len_bytes(buf);
-    int packet_len = header_len + rem_len;
-
-    if (packet_len > buf_size) {
-        fprintf(stderr, "Packet too large: %d > %d\n", packet_len, buf_size);
-        return -1;
-    }
-
-    while (total < packet_len) {
-        ret = recv(g_sock, buf + total, packet_len - total, 0);
-        if (ret <= 0) return ret;
-        total += ret;
-    }
-
-    return total;
-}
-
 /* ---------- 主动发布消息 (从标准输入获取) ---------- */
 static void publish_from_input(const char* input) {
     char topic[64];
@@ -198,8 +223,8 @@ static void publish_from_input(const char* input) {
     }
 
     if (mqtt_publish(&g_broker,
-                     topic, topic + strlen(topic),
-                     payload, payload + strlen(payload),
+                     topic, strlen(topic),
+                     payload, strlen(payload),
                      FALSE, FALSE, 1, NULL) != 1) {
         printf("Publish failed\n");
     } else {
